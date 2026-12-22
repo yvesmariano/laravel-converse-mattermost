@@ -69,20 +69,33 @@ Converse handles messages on your queue, so a queue worker must be running.
 | Feature | |
 |---|---|
 | Mentions, direct messages, threads | Yes |
-| Sending and editing messages | Yes |
+| Sending, editing and deleting messages | Yes |
+| Ephemeral messages | Yes, see [Ephemeral messages](#ephemeral-messages) |
+| Opening direct messages | Yes |
+| Looking up users by id or username | Yes. The gateway never passes on email addresses. |
 | Adding and removing reactions | Yes |
 | Typing indicator | Yes. Mattermost has no custom status text. |
-| Receiving attachments | Yes |
+| Receiving and sending attachments | Yes |
 | Linked accounts | Yes, keyed by Mattermost user id |
 | Cards | Rendered as Markdown |
 | Buttons, selects, approvals | Shown as text, not clickable. Approvals are answered by replying `yes` or `no`. |
-| Sending attachments, deleting, ephemeral messages, opening direct messages | Not yet: [gateway issue #1](https://github.com/yvesmariano/mattermost-message-gateway/issues/1) |
 | Incoming reactions, edits and deletions | Not yet. Other events listed in `FORWARD_EVENTS` are ignored. |
+
+Sending, deleting, ephemeral messages, direct messages and user lookup need the gateway routes added for [gateway issue #1](https://github.com/yvesmariano/mattermost-message-gateway/issues/1).
+
+## Ephemeral messages
+
+Mattermost requires the system-wide `create_post_ephemeral` permission, which no role has by default. Grant it to a role only the bot's account holds, not to every user: granting it to `system_user` lets anyone create ephemeral posts through the Mattermost API.
+
+Mattermost does not check that the bot belongs to the channel of an ephemeral post. The driver always posts it in the channel and thread of a `Thread` it was given, so only send ephemeral messages to threads that came from an incoming message, where the bot takes part.
+
+An ephemeral message is not stored by Mattermost: it disappears when the user reloads, and it cannot be edited or deleted.
 
 ## Behavior to know about
 
 - **Followed threads:** the gateway also forwards replies without a mention in threads the bot takes part in. The driver treats them as mentions, so the bot answers. Set `FOLLOW_THREADS=false` in the gateway to turn this off.
 - **Conversations:** with the gateway's default `REPLY_IN_THREAD=true`, each top-level message starts its own conversation, direct messages included. With `false`, top-level messages in a channel share one.
+- **Attachments without a caption:** the gateway requires text on every post, so the file name is used as the message.
 - **Mentions:** Mattermost mentions people by username, so `mention('maria')` expects a username, not a user id.
 - **`@channel`, `@all` and `@here`:** cards neutralize mentions in their text, but normal messages, including agent answers, are sent as they are. Remove the bot's permission to use channel mentions in Mattermost if it should never notify everyone.
 

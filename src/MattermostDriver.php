@@ -18,22 +18,30 @@ use Laravel\Converse\Cards\Card;
 use Laravel\Converse\Contracts\Drivers\KeysAccounts;
 use Laravel\Converse\Contracts\Drivers\ReceivesWebhooks;
 use Laravel\Converse\Contracts\Drivers\SupportsAddReactions;
+use Laravel\Converse\Contracts\Drivers\SupportsDeleteMessages;
 use Laravel\Converse\Contracts\Drivers\SupportsDownloadAttachments;
 use Laravel\Converse\Contracts\Drivers\SupportsEditMessages;
+use Laravel\Converse\Contracts\Drivers\SupportsFindUsers;
+use Laravel\Converse\Contracts\Drivers\SupportsGetUsers;
+use Laravel\Converse\Contracts\Drivers\SupportsOpenDirectMessages;
 use Laravel\Converse\Contracts\Drivers\SupportsRemoveReactions;
+use Laravel\Converse\Contracts\Drivers\SupportsSendAttachments;
+use Laravel\Converse\Contracts\Drivers\SupportsSendEphemeralMessages;
 use Laravel\Converse\Contracts\Drivers\SupportsUpdateStatuses;
 use Laravel\Converse\Drivers\Concerns\RetriesRateLimits;
 use Laravel\Converse\Drivers\Driver;
 use Laravel\Converse\Enums\AttachmentType;
 use Laravel\Converse\Enums\Emoji;
 use Laravel\Converse\Enums\ThreadStatus;
+use Laravel\Converse\Exceptions\AttachmentException;
 use Laravel\Converse\Exceptions\DriverException;
+use Laravel\Converse\Exceptions\DriverRequestException;
 use Laravel\Converse\Markdown;
 use Laravel\Converse\SentMessage;
 use Laravel\Converse\Thread;
 use Laravel\Converse\User;
 
-class MattermostDriver extends Driver implements KeysAccounts, ReceivesWebhooks, SupportsAddReactions, SupportsDownloadAttachments, SupportsEditMessages, SupportsRemoveReactions, SupportsUpdateStatuses
+class MattermostDriver extends Driver implements KeysAccounts, ReceivesWebhooks, SupportsAddReactions, SupportsDeleteMessages, SupportsDownloadAttachments, SupportsEditMessages, SupportsFindUsers, SupportsGetUsers, SupportsOpenDirectMessages, SupportsRemoveReactions, SupportsSendAttachments, SupportsSendEphemeralMessages, SupportsUpdateStatuses
 {
     use RetriesRateLimits;
 
@@ -165,6 +173,59 @@ class MattermostDriver extends Driver implements KeysAccounts, ReceivesWebhooks,
         return new SentMessage($thread, $messageId, $post);
     }
 
+    public function deleteMessage(Thread $thread, string $messageId): void
+    {
+        $this->api('DELETE', 'posts/'.rawurlencode($messageId));
+    }
+
+    /**
+     * Mattermost does not check that the bot belongs to the channel, so this only
+     * ever posts in the channel of a thread the bot received a message from.
+     */
+    public function sendEphemeralMessage(Thread $thread, Card|Markdown|string $content, User $to): SentMessage
+    {
+        $post = $this->api('POST', 'posts/ephemeral', Arr::whereNotNull([
+            'user_id' => $to->id(),
+            'channel_id' => $thread->channel()->id(),
+            'root_id' => $thread->id(),
+            'message' => $this->text($content),
+        ]));
+
+        return new SentMessage($thread, (string) ($post['id'] ?? ''), $post);
+    }
+
+    public function sendAttachment(Thread $thread, Attachment $attachment, Card|Markdown|string|null $caption = null): SentMessage
+    {
+        $file = $this->upload($thread, $attachment);
+
+        // The gateway requires text on every post, so a file without a caption carries its name.
+        $post = $this->api('POST', 'posts', Arr::whereNotNull([
+            'channel_id' => $thread->channel()->id(),
+            'root_id' => $thread->id(),
+            'message' => $caption === null ? $attachment->label() : $this->text($caption),
+            'file_ids' => [(string) ($file['id'] ?? '')],
+        ]));
+
+        return new SentMessage($thread, (string) ($post['id'] ?? ''), $post);
+    }
+
+    public function openDirectMessage(string $recipient): Thread
+    {
+        $channel = $this->api('POST', 'channels/direct', ['user_id' => $recipient]);
+
+        return new Thread($this->connection(), (string) ($channel['id'] ?? ''), user: new User($recipient), directMessage: true);
+    }
+
+    public function getUser(string $id): ?User
+    {
+        return $this->lookUp('users/'.rawurlencode($id));
+    }
+
+    public function findUser(string $username): ?User
+    {
+        return $this->lookUp('users/username/'.rawurlencode(ltrim($username, '@')));
+    }
+
     public function addReaction(Thread $thread, string $messageId, Emoji|string $emoji): void
     {
         $this->api('POST', 'posts/'.rawurlencode($messageId).'/reactions', ['emoji_name' => Emoji::shortcode($emoji)]);
@@ -203,6 +264,65 @@ class MattermostDriver extends Driver implements KeysAccounts, ReceivesWebhooks,
         return $user->isAnonymous() ? null : $user->id();
     }
 
+    protected function lookUp(string $path): ?User
+    {
+        try {
+            $found = $this->api('GET', $path);
+        } catch (DriverRequestException $exception) {
+            if ($exception->response()->notFound()) {
+                return null;
+            }
+
+            throw $exception;
+        }
+
+        $name = (string) ($found['display_name'] ?? '');
+        $username = (string) ($found['username'] ?? '');
+
+        return new User(
+            id: (string) ($found['id'] ?? ''),
+            name: $name === '' ? null : $name,
+            username: $username === '' ? null : $username,
+            isBot: ($found['is_bot'] ?? false) === true,
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    protected function upload(Thread $thread, Attachment $attachment): array
+    {
+        $query = http_build_query(['channel_id' => $thread->channel()->id(), 'filename' => $attachment->name() ?? $attachment->label()]);
+
+        try {
+            $response = Http::withToken($this->token('api_token'))
+                ->timeout((int) config('converse.attachments.timeout', 30))
+                ->setHandler($this->handler())
+                ->withBody($this->contents($attachment), $attachment->mimeType())
+                ->post($this->url('files?'.$query))
+                ->throw();
+        } catch (RequestException $requestException) {
+            throw $this->rejected('POST', 'files', $requestException->response);
+        }
+
+        return (array) $response->json();
+    }
+
+    protected function contents(Attachment $attachment): string
+    {
+        if ($attachment->hasContents() || $attachment->isStored()) {
+            return $attachment->contents();
+        }
+
+        $url = (string) $attachment->url();
+
+        if (! Str::startsWith($url, 'https://')) {
+            throw new AttachmentException('Mattermost attachments need contents, a stored file or an HTTPS URL.');
+        }
+
+        return $this->downloader()->fetch($url, [], (int) config('converse.attachments.max_bytes', 10485760), (int) config('converse.attachments.timeout', 30));
+    }
+
     protected function text(Card|Markdown|string $content): string
     {
         return $content instanceof Card ? CardRenderer::render($content) : (string) $content;
@@ -233,18 +353,21 @@ class MattermostDriver extends Driver implements KeysAccounts, ReceivesWebhooks,
                 ->send($method, $this->url($path), $payload === [] ? [] : ['json' => $payload])
                 ->throw();
         } catch (RequestException $requestException) {
-            $response = $requestException->response;
-
-            throw $this->requestFailed(sprintf(
-                'Mattermost gateway call [%s %s] failed with status [%d] and error [%s].',
-                $method,
-                $path,
-                $response->status(),
-                (string) $response->json('error', 'unknown error'),
-            ), $response);
+            throw $this->rejected($method, $path, $requestException->response);
         }
 
         return (array) $response->json();
+    }
+
+    protected function rejected(string $method, string $path, Response $response): DriverRequestException
+    {
+        return $this->requestFailed(sprintf(
+            'Mattermost gateway call [%s %s] failed with status [%d] and error [%s].',
+            $method,
+            $path,
+            $response->status(),
+            (string) $response->json('error', 'unknown error'),
+        ), $response);
     }
 
     protected function rateLimitDelay(Response $response): ?int
